@@ -142,16 +142,119 @@ let temporaryRoot = FileManager.default.temporaryDirectory
     .appendingPathComponent("flow-tests-\(UUID().uuidString)", isDirectory: true)
 let store = UsageStore(fileURL: temporaryRoot.appendingPathComponent("nested/usage.json"))
 
-expectEqual(store.load(), [:], "missing file loads empty usage")
+expectEqual(store.load().days, [:], "missing file loads empty usage")
+expectEqual(store.load().perInterface, [:], "missing file loads empty per-interface usage")
+expectTrue(!store.load().alerts.enabled, "missing file loads alerts disabled")
 
 let savedDays = ["2026-10-27": UsageTotals(down: 12_345, up: 678), "2026-10-26": UsageTotals(down: 99, up: 1)]
-try store.save(savedDays)
-expectEqual(store.load(), savedDays, "usage survives save and load")
+let savedPerInterface = ["en0": ["2026-10-27": UsageTotals(down: 12_345, up: 678)]]
+let savedAlerts = AlertSettings(enabled: true, dailyGB: 10, monthlyGB: 100, alertedDay: "2026-10-27", alertedMonth: nil)
+try store.save(StoredUsage(days: savedDays, perInterface: savedPerInterface, alerts: savedAlerts))
+expectEqual(store.load().days, savedDays, "usage survives save and load")
+expectEqual(store.load().perInterface, savedPerInterface, "per-interface usage survives save and load")
+expectEqual(store.load().alerts, savedAlerts, "alert settings survive save and load")
+
+// A version-1 file (days only) must still load.
+let legacyPayload = #"{"version":1,"days":{"2026-10-27":{"down":5,"up":2}}}"#
+try legacyPayload.write(to: store.fileURL, atomically: true, encoding: .utf8)
+expectEqual(store.load().days, ["2026-10-27": UsageTotals(down: 5, up: 2)], "legacy version-1 file loads")
+expectEqual(store.load().perInterface, [:], "legacy file has no per-interface data")
+expectTrue(!store.load().alerts.enabled, "legacy file has alerts disabled")
 
 try "not json at all".write(to: store.fileURL, atomically: true, encoding: .utf8)
-expectEqual(store.load(), [:], "corrupt file loads empty usage")
+expectEqual(store.load().days, [:], "corrupt file loads empty usage")
 
 try? FileManager.default.removeItem(at: temporaryRoot)
+
+// MARK: - Per-interface accounting
+
+var interfaceUsage = UsageAccumulator()
+interfaceUsage.addInterface(name: "en0", down: 1_000, up: 200, at: october27, calendar: utc)
+interfaceUsage.addInterface(name: "en0", down: 500, up: 50, at: october27, calendar: utc)
+interfaceUsage.addInterface(name: "utun3", down: 700, up: 70, at: october27, calendar: utc)
+expectEqual(
+    interfaceUsage.interfaceTotals(name: "en0", on: october27, calendar: utc),
+    UsageTotals(down: 1_500, up: 250),
+    "interface totals accumulate"
+)
+expectEqual(
+    interfaceUsage.interfaceTotals(name: "utun3", on: october27, calendar: utc),
+    UsageTotals(down: 700, up: 70),
+    "separate interfaces stay separate"
+)
+expectEqual(interfaceUsage.interfaceNames(), ["en0", "utun3"], "interface names sorted")
+expectEqual(interfaceUsage.days, [:], "per-interface data does not touch day totals")
+
+let oldDay = makeDate(2026, 1, 15)
+interfaceUsage.addInterface(name: "en0", down: 10, up: 1, at: oldDay, calendar: utc)
+interfaceUsage.pruneInterfaceHistory(keepingDays: 90, now: october27, calendar: utc)
+expectEqual(
+    interfaceUsage.perInterface["en0"]?.keys.sorted(),
+    ["2026-10-27"],
+    "prune keeps only recent interface days"
+)
+
+// MARK: - Alerts
+
+var alerts = AlertState()
+let alertLimits = AlertLimits(dailyBytes: 1_000, monthlyBytes: 10_000)
+expectTrue(
+    alerts.due(today: UsageTotals(down: 500), month: UsageTotals(), limits: alertLimits, dayKey: "2026-10-27", monthKey: "2026-10").isEmpty,
+    "below limits raises no alert"
+)
+let dailyHit = alerts.due(today: UsageTotals(down: 1_000), month: UsageTotals(), limits: alertLimits, dayKey: "2026-10-27", monthKey: "2026-10")
+expectEqual(dailyHit, [.daily], "daily limit fires once at the threshold")
+alerts.mark(.daily, dayKey: "2026-10-27", monthKey: "2026-10")
+expectTrue(
+    alerts.due(today: UsageTotals(down: 5_000), month: UsageTotals(), limits: alertLimits, dayKey: "2026-10-27", monthKey: "2026-10").isEmpty,
+    "same day does not fire twice"
+)
+let nextDayHit = alerts.due(today: UsageTotals(down: 1_000), month: UsageTotals(), limits: alertLimits, dayKey: "2026-10-28", monthKey: "2026-10")
+expectEqual(nextDayHit, [.daily], "new day fires again")
+alerts.mark(.daily, dayKey: "2026-10-28", monthKey: "2026-10")
+let monthlyHit = alerts.due(today: UsageTotals(), month: UsageTotals(up: 10_000), limits: alertLimits, dayKey: "2026-10-28", monthKey: "2026-10")
+expectEqual(monthlyHit, [.monthly], "monthly limit fires independently")
+alerts.reset()
+expectEqual(
+    alerts.due(today: UsageTotals(down: 1_000), month: UsageTotals(up: 10_000), limits: alertLimits, dayKey: "2026-10-28", monthKey: "2026-10"),
+    [.daily, .monthly],
+    "reset clears fired alerts"
+)
+expectTrue(
+    alerts.due(today: UsageTotals(down: 1_000), month: UsageTotals(), limits: AlertLimits(dailyBytes: 0), dayKey: "2026-10-28", monthKey: "2026-10").isEmpty,
+    "zero limit never fires"
+)
+expectEqual(AlertSettings(enabled: true, dailyGB: 2.5, monthlyGB: nil).limits.dailyBytes, 2_500_000_000, "GB converts to bytes")
+
+// MARK: - History and CSV
+
+let historyDays = usageHistory(
+    days: [
+        "2026-10-25": UsageTotals(down: 10, up: 5),
+        "2026-10-26": UsageTotals(down: 20, up: 5),
+        "2026-10-27": UsageTotals(down: 30, up: 10),
+        "2026-11-01": UsageTotals(down: 40, up: 10),
+    ],
+    limit: 3,
+    calendar: utc
+)
+expectEqual(historyDays.map(\.day), ["2026-10-26", "2026-10-27", "2026-11-01"], "history keeps the newest days sorted")
+expectEqual(historyDays.first?.totals.total, 25, "history carries totals")
+
+let csv = usageCSV(
+    days: ["2026-10-27": UsageTotals(down: 100, up: 40)],
+    perInterface: ["en0": ["2026-10-27": UsageTotals(down: 100, up: 40)]]
+)
+expectEqual(
+    csv,
+    """
+    date,interface,down_bytes,up_bytes,total_bytes
+    2026-10-27,total,100,40,140
+    2026-10-27,en0,100,40,140
+
+    """,
+    "CSV lists totals then per-interface rows"
+)
 
 // MARK: - WidgetSnapshot
 

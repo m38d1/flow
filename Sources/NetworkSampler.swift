@@ -20,6 +20,12 @@ struct NetworkSnapshot: Equatable {
 final class NetworkSampler {
     private var labelCache: [String: String] = [:]
     private var cachedPrimary: (name: String?, fetchedAt: TimeInterval) = (nil, 0)
+    // Created once; creating a store per refresh leaked it every couple of seconds.
+    private let dynamicStore: SCDynamicStore?
+
+    init() {
+        dynamicStore = SCDynamicStoreCreate(nil, "Flow" as CFString, nil, nil)
+    }
 
     func snapshot() -> NetworkSnapshot {
         let timestamp = ProcessInfo.processInfo.systemUptime
@@ -119,7 +125,7 @@ final class NetworkSampler {
             return cachedPrimary.name
         }
         var name: String?
-        if let store = SCDynamicStoreCreate(nil, "Flow" as CFString, nil, nil),
+        if let store = dynamicStore,
            let value = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] {
             name = value["PrimaryInterface"] as? String
         }

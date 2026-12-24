@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import ServiceManagement
+import UserNotifications
 import WidgetKit
 
 struct TrafficPoint: Identifiable {
@@ -30,8 +31,11 @@ final class FlowModel: ObservableObject {
     @Published private(set) var interfaces: [InterfaceReading] = []
     @Published private(set) var primaryLabel = "No connection"
     @Published private(set) var isOnline = false
-    @Published private(set) var menuBarTitle = "↓   0 ↑   0"
+    @Published private(set) var menuBarImage: NSImage?
     @Published var launchAtLogin = false
+    @Published var alertsEnabled = false
+    @Published var dailyLimitInput = ""
+    @Published var monthlyLimitInput = ""
 
     private let sampler = NetworkSampler()
     private let store: UsageStore
@@ -39,11 +43,16 @@ final class FlowModel: ObservableObject {
     private var usage = UsageAccumulator()
     private var calculators: [String: RateCalculator] = [:]
     private var lastPrimary: (name: String, down: UInt64, up: UInt64)?
+    private var lastInterfaceCounters: [String: CounterSample] = [:]
     private var timer: DispatchSourceTimer?
+    // True while the popover is open: sample every second. Idle sampling is
+    // slower to save battery; the menu bar stays readable either way.
+    private var isActive = false
     private var dirty = false
     private var lastSave = Date.distantPast
     private var lastWidgetSave = Date.distantPast
     private var lastWidgetReload = Date.distantPast
+    private var alertState = AlertState()
     private let activityToken: NSObjectProtocol
     private var observers: [NSObjectProtocol] = []
 
@@ -51,7 +60,13 @@ final class FlowModel: ObservableObject {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         store = UsageStore(fileURL: support.appendingPathComponent("Flow/usage.json"))
         widgetStore = WidgetSnapshotStore(fileURL: WidgetSnapshotStore.defaultURL)
-        usage.restore(days: store.load())
+        let stored = store.load()
+        usage.restore(days: stored.days, perInterface: stored.perInterface)
+        usage.pruneInterfaceHistory()
+        alertsEnabled = stored.alerts.enabled
+        dailyLimitInput = Self.gbText(stored.alerts.dailyGB)
+        monthlyLimitInput = Self.gbText(stored.alerts.monthlyGB)
+        alertState = stored.alerts.state
         activityToken = ProcessInfo.processInfo.beginActivity(
             options: .background,
             reason: "Flow samples network counters continuously"
@@ -61,6 +76,7 @@ final class FlowModel: ObservableObject {
         }
         refreshLoginItem()
         refreshUsage(now: Date())
+        menuBarImage = makeMenuBarImage()
         start()
     }
 
@@ -75,6 +91,19 @@ final class FlowModel: ObservableObject {
             var calculator = calculators[item.name] ?? RateCalculator()
             let rate = calculator.sample(at: snapshot.timestamp, down: item.down, up: item.up)
             calculators[item.name] = calculator
+
+            if let last = lastInterfaceCounters[item.name] {
+                let downBytes = counterDelta(current: item.down, previous: last.down)
+                let upBytes = counterDelta(current: item.up, previous: last.up)
+                if downBytes > 0 || upBytes > 0 {
+                    usage.addInterface(name: item.name, down: downBytes, up: upBytes, at: now)
+                    dirty = true
+                }
+            }
+            lastInterfaceCounters[item.name] = CounterSample(
+                timestamp: snapshot.timestamp, down: item.down, up: item.up
+            )
+
             let isPrimary = item.name == snapshot.primaryName
             if isPrimary || rate.down > 1 || rate.up > 1 {
                 readings.append(InterfaceReading(
@@ -87,6 +116,7 @@ final class FlowModel: ObservableObject {
             }
         }
         calculators = calculators.filter { seen.contains($0.key) }
+        lastInterfaceCounters = lastInterfaceCounters.filter { seen.contains($0.key) }
 
         readings.sort { first, second in
             if first.isPrimary != second.isPrimary { return first.isPrimary }
@@ -112,6 +142,16 @@ final class FlowModel: ObservableObject {
                 usage.add(down: downBytes, up: upBytes, at: now)
                 dirty = true
             }
+        } else if let last = lastPrimary,
+                  let old = snapshot.interfaces.first(where: { $0.name == last.name }) {
+            // The primary switched (for example to a VPN): count the old
+            // interface's traffic up to this tick so nothing is lost in the gap.
+            let downBytes = counterDelta(current: old.down, previous: last.down)
+            let upBytes = counterDelta(current: old.up, previous: last.up)
+            if downBytes > 0 || upBytes > 0 {
+                usage.add(down: downBytes, up: upBytes, at: now)
+                dirty = true
+            }
         }
         if let name = snapshot.primaryName {
             lastPrimary = (name, snapshot.primaryDown, snapshot.primaryUp)
@@ -120,7 +160,8 @@ final class FlowModel: ObservableObject {
         }
 
         refreshUsage(now: now)
-        updateMenuBarTitle()
+        checkAlerts(now: now)
+        updateMenuBarImage()
         publishWidgetSnapshot(now: now, force: false)
 
         if dirty, now.timeIntervalSince(lastSave) > 5 {
@@ -130,6 +171,7 @@ final class FlowModel: ObservableObject {
 
     func resetUsage() {
         usage.resetAll()
+        alertState.reset()
         dirty = true
         saveUsage()
         refreshUsage(now: Date())
@@ -162,12 +204,99 @@ final class FlowModel: ObservableObject {
         NSApplication.shared.terminate(nil)
     }
 
+    // MARK: - Alerts
+
+    func setAlertsEnabled(_ enabled: Bool) {
+        alertsEnabled = enabled
+        if enabled {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        persistAlertSettings()
+    }
+
+    func updateAlertLimits() {
+        persistAlertSettings()
+    }
+
+    private func persistAlertSettings() {
+        dirty = true
+        saveUsage()
+    }
+
+    private func currentAlertSettings() -> AlertSettings {
+        AlertSettings(
+            enabled: alertsEnabled,
+            dailyGB: parseGB(dailyLimitInput),
+            monthlyGB: parseGB(monthlyLimitInput),
+            alertedDay: alertState.alertedDay,
+            alertedMonth: alertState.alertedMonth
+        )
+    }
+
+    private func parseGB(_ text: String) -> Double? {
+        let cleaned = text.replacingOccurrences(of: "،", with: ".").replacingOccurrences(of: ",", with: ".")
+        guard let value = Double(cleaned), value > 0 else { return nil }
+        return value
+    }
+
+    private func checkAlerts(now: Date) {
+        guard alertsEnabled else { return }
+        let dayKey = usageDayKey(now)
+        let monthKey = usageMonthKey(now)
+        let limits = currentAlertSettings().limits
+        let kinds = alertState.due(today: today, month: month, limits: limits, dayKey: dayKey, monthKey: monthKey)
+        for kind in kinds {
+            alertState.mark(kind, dayKey: dayKey, monthKey: monthKey)
+            postAlert(kind)
+        }
+    }
+
+    private func postAlert(_ kind: AlertKind) {
+        let content = UNMutableNotificationContent()
+        switch kind {
+        case .daily:
+            content.title = "Flow: daily limit reached"
+            content.body = "Today's usage is \(ByteFormat.bytes(Double(today.total)))."
+        case .monthly:
+            content.title = "Flow: monthly limit reached"
+            content.body = "Usage this month is \(ByteFormat.bytes(Double(month.total)))."
+        }
+        let identifier = "flow.alert.\(kind).\(Int(Date().timeIntervalSince1970))"
+        let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+        persistAlertSettings()
+    }
+
+    private static func gbText(_ value: Double?) -> String {
+        guard let value, value > 0 else { return "" }
+        return value == value.rounded() ? String(Int(value)) : String(format: "%g", value)
+    }
+
+    // MARK: - History
+
+    func recentDays(limit: Int = 30) -> [DayUsage] {
+        usageHistory(days: usage.days, limit: limit)
+    }
+
+    func interfaceTodayTotal(name: String) -> UsageTotals {
+        usage.interfaceTotals(name: name, on: Date())
+    }
+
+    func exportCSV(to url: URL) throws {
+        try usageCSV(days: usage.days, perInterface: usage.perInterface)
+            .write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    // MARK: - Timer
+
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        rescheduleTimer()
+    }
+
     private func start() {
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.2, repeating: 1.0, leeway: .milliseconds(100))
-        timer.setEventHandler { [weak self] in self?.tick() }
-        timer.resume()
-        self.timer = timer
+        rescheduleTimer(initialDelay: 0.2)
 
         let center = NSWorkspace.shared.notificationCenter
         observers.append(center.addObserver(
@@ -184,17 +313,58 @@ final class FlowModel: ObservableObject {
         })
     }
 
+    private func rescheduleTimer(initialDelay: TimeInterval? = nil) {
+        timer?.cancel()
+        let newTimer = DispatchSource.makeTimerSource(queue: .main)
+        let interval: TimeInterval = isActive ? 1.0 : 3.0
+        let deadline = DispatchTime.now() + (initialDelay ?? interval)
+        newTimer.schedule(
+            deadline: deadline,
+            repeating: interval,
+            leeway: .milliseconds(150)
+        )
+        newTimer.setEventHandler { [weak self] in self?.tick() }
+        newTimer.resume()
+        timer = newTimer
+    }
+
     private func refreshUsage(now: Date) {
         today = usage.totals(on: now)
         month = usage.monthTotals(containing: now)
         session = usage.session
     }
 
-    private func updateMenuBarTitle() {
-        let title = "↓\(padded(ByteFormat.compactRate(downRate))) ↑\(padded(ByteFormat.compactRate(upRate)))"
-        if title != menuBarTitle {
-            menuBarTitle = title
+    // MARK: - Menu bar
+
+    /// Two stacked lines — upload on top, download below — drawn as a
+    /// template image so the system tints it for light/dark menu bars and
+    /// the item stays as narrow as the wider of the two lines.
+    private func makeMenuBarImage() -> NSImage {
+        let upText = "↑ \(ByteFormat.compactRate(upRate))"
+        let downText = "↓ \(ByteFormat.compactRate(downRate))"
+        let font = NSFont.monospacedSystemFont(ofSize: 10, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black,
+        ]
+        let textWidth = max(
+            (upText as NSString).size(withAttributes: attrs).width,
+            (downText as NSString).size(withAttributes: attrs).width
+        )
+        let width = ceil(textWidth) + 8
+        let height: CGFloat = 24
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { rect in
+            let x = (rect.width - textWidth) / 2
+            (upText as NSString).draw(at: NSPoint(x: x, y: 12), withAttributes: attrs)
+            (downText as NSString).draw(at: NSPoint(x: x, y: 0), withAttributes: attrs)
+            return true
         }
+        image.isTemplate = true
+        return image
+    }
+
+    private func updateMenuBarImage() {
+        menuBarImage = makeMenuBarImage()
     }
 
     private func publishWidgetSnapshot(now: Date, force: Bool) {
@@ -221,14 +391,13 @@ final class FlowModel: ObservableObject {
         }
     }
 
-    private func padded(_ value: String) -> String {
-        let width = 4
-        return value.count >= width ? value : String(repeating: " ", count: width - value.count) + value
-    }
-
     private func saveUsage() {
         do {
-            try store.save(usage.days)
+            try store.save(StoredUsage(
+                days: usage.days,
+                perInterface: usage.perInterface,
+                alerts: currentAlertSettings()
+            ))
             dirty = false
             lastSave = Date()
         } catch {

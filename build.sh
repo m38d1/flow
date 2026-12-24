@@ -8,7 +8,7 @@ BUILD_DIR="build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
 WIDGET_BUNDLE="$APP_BUNDLE/Contents/PlugIns/FlowWidget.appex"
 SOURCES=(Sources/Core.swift Sources/NetworkSampler.swift Sources/FlowModel.swift Sources/Views.swift Sources/main.swift)
-FRAMEWORKS=(-framework Cocoa -framework SwiftUI -framework Charts -framework SystemConfiguration -framework ServiceManagement)
+FRAMEWORKS=(-framework Cocoa -framework SwiftUI -framework Charts -framework SystemConfiguration -framework ServiceManagement -framework UserNotifications)
 WIDGET_SOURCES=(Sources/Core.swift Widget/FlowWidget.swift)
 # App extensions enter through Foundation's NSExtensionMain, which installs the
 # extension runtime and the XPC listener; a plain Swift main exits immediately.

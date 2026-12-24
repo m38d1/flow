@@ -21,7 +21,8 @@ struct FlowProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<FlowEntry>) -> Void) {
         let now = Date()
-        let next = Calendar.current.date(byAdding: .minute, value: 15, to: now) ?? now.addingTimeInterval(900)
+        // Match the README: refresh about once a minute while Flow.app is running.
+        let next = Calendar.current.date(byAdding: .minute, value: 1, to: now) ?? now.addingTimeInterval(60)
         completion(Timeline(entries: [FlowEntry(date: now, snapshot: load())], policy: .after(next)))
     }
 

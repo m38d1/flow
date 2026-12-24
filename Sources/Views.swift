@@ -1,6 +1,7 @@
 import AppKit
 import Charts
 import SwiftUI
+import UniformTypeIdentifiers
 
 private let downColor = Color(red: 0.20, green: 0.47, blue: 0.98)
 private let upColor = Color(red: 0.02, green: 0.66, blue: 0.53)
@@ -8,6 +9,7 @@ private let upColor = Color(red: 0.02, green: 0.66, blue: 0.53)
 struct PopoverView: View {
     @ObservedObject var model: FlowModel
     @State private var confirmReset = false
+    @State private var showHistory = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -18,12 +20,16 @@ struct PopoverView: View {
             sessionRow
             interfacesBlock
             Divider().opacity(0.35)
+            alertsBlock
             footer
         }
         .padding(.horizontal, 16)
-        .padding(.top, 16)
-        .padding(.bottom, 8)
-        .frame(width: 344, height: 532, alignment: .top)
+        .padding(.top, 20)
+        .padding(.bottom, 12)
+        .frame(width: 344, height: 544, alignment: .top)
+        .sheet(isPresented: $showHistory) {
+            HistoryView(model: model)
+        }
         .background(
             ZStack {
                 Rectangle().fill(.thinMaterial)
@@ -178,7 +184,7 @@ struct PopoverView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(Array(model.interfaces.prefix(2))) { reading in
+                ForEach(model.interfaces) { reading in
                     interfaceRow(reading)
                 }
             }
@@ -205,10 +211,54 @@ struct PopoverView: View {
                     .background(Capsule().fill(upColor.opacity(0.12)))
             }
             Spacer(minLength: 8)
+            let today = model.interfaceTodayTotal(name: reading.name)
+            if today.total > 0 {
+                Text(ByteFormat.bytes(Double(today.total)))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
             Text("↓ \(ByteFormat.compactRate(reading.down))  ↑ \(ByteFormat.compactRate(reading.up))")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private var alertsBlock: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Toggle(isOn: Binding(
+                get: { model.alertsEnabled },
+                set: { model.setAlertsEnabled($0) }
+            )) {
+                Text("Usage alerts")
+                    .font(.system(size: 11))
+            }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+
+            if model.alertsEnabled {
+                HStack(spacing: 6) {
+                    Text("Daily")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    TextField("GB", text: $model.dailyLimitInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 56)
+                        .font(.system(size: 10, design: .monospaced))
+                        .onSubmit { model.updateAlertLimits() }
+                    Text("Monthly")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    TextField("GB", text: $model.monthlyLimitInput)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 56)
+                        .font(.system(size: 10, design: .monospaced))
+                        .onSubmit { model.updateAlertLimits() }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(10)
+        .glassCard()
     }
 
     private var footer: some View {
@@ -228,6 +278,15 @@ struct PopoverView: View {
                     confirmReset = true
                 } label: {
                     Label("Reset usage", systemImage: "arrow.counterclockwise")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+
+                Button {
+                    showHistory = true
+                } label: {
+                    Label("History", systemImage: "chart.bar")
                         .font(.system(size: 10))
                 }
                 .buttonStyle(.plain)
@@ -336,5 +395,123 @@ private extension View {
                         .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
                 )
         )
+    }
+}
+
+struct HistoryView: View {
+    @ObservedObject var model: FlowModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var exportMessage: String?
+
+    private var days: [DayUsage] { model.recentDays() }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Usage history")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if days.isEmpty {
+                Spacer()
+                Text("No usage recorded yet.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            } else {
+                Chart(days) { day in
+                    BarMark(
+                        x: .value("Day", day.date, unit: .day),
+                        y: .value("Total", Double(day.totals.total))
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [downColor, upColor],
+                            startPoint: .bottom,
+                            endPoint: .top
+                        )
+                    )
+                    .cornerRadius(2)
+                }
+                .chartXAxis {
+                    AxisMarks(values: .stride(by: .day, count: 7)) { _ in
+                        AxisGridLine()
+                        AxisValueLabel(format: .dateTime.day().month(.abbreviated))
+                            .font(.system(size: 8))
+                    }
+                }
+                .chartYAxis(.hidden)
+                .frame(height: 160)
+                .padding(10)
+                .glassCard()
+
+                usageSummary
+
+                HStack {
+                    if let exportMessage {
+                        Text(exportMessage)
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Spacer()
+                    Button {
+                        exportCSV()
+                    } label: {
+                        Label("Export CSV", systemImage: "square.and.arrow.up")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            HStack {
+                Text("Last \(days.count) day\(days.count == 1 ? "" : "s")")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+            }
+        }
+        .padding(16)
+        .frame(width: 344, height: 360, alignment: .top)
+        .background(.thinMaterial)
+    }
+
+    private var usageSummary: some View {
+        let total = days.reduce(UsageTotals()) { result, day in
+            UsageTotals(down: result.down + day.totals.down, up: result.up + day.totals.up)
+        }
+        return HStack(spacing: 8) {
+            UsageCard(title: "Total", totals: total)
+            UsageCard(
+                title: "Busiest day",
+                totals: days.map(\.totals).max { $0.total < $1.total } ?? UsageTotals()
+            )
+        }
+    }
+
+    private func exportCSV() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "flow-usage.csv"
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try model.exportCSV(to: url)
+            exportMessage = "Saved"
+        } catch {
+            exportMessage = "Export failed"
+        }
     }
 }
